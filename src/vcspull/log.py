@@ -70,10 +70,26 @@ def _libvcs_stream_level(verbosity: int) -> int:
     return logging.WARNING
 
 
+def _resolve_color(color: bool | str | None = None) -> bool:
+    """Return whether ANSI color sequences should be emitted."""
+    if isinstance(color, bool):
+        return color
+    if color is not None:
+        normalized = color.lower()
+        if normalized == "never":
+            return False
+        if normalized == "always":
+            return True
+    if os.environ.get("NO_COLOR"):
+        return False
+    return bool(sys.stdout.isatty())
+
+
 def setup_logger(
     log: logging.Logger | None = None,
     level: t.Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO",
     verbosity: int = 0,
+    color: bool | str | None = None,
 ) -> None:
     """Configure the vcspull logging hierarchy once and reuse it everywhere.
 
@@ -91,6 +107,7 @@ def setup_logger(
     """
     resolved_level = getattr(logging, level.upper(), logging.INFO)
     libvcs_stream_level = _libvcs_stream_level(verbosity)
+    use_color = _resolve_color(color)
 
     vcspull_logger = logging.getLogger("vcspull")
 
@@ -111,7 +128,7 @@ def setup_logger(
         stream_handler = logging.StreamHandler()
         stream_handler.stream = sys.stdout
         if resolved_level <= logging.DEBUG:
-            stream_handler.setFormatter(DebugLogFormatter())
+            stream_handler.setFormatter(DebugLogFormatter(color=use_color))
         else:
             stream_handler.setFormatter(SimpleLogFormatter())
         vcspull_logger.addHandler(stream_handler)
@@ -120,7 +137,7 @@ def setup_logger(
         # Update formatter to match requested verbosity
         formatter: logging.Formatter
         formatter = (
-            DebugLogFormatter()
+            DebugLogFormatter(color=use_color)
             if resolved_level <= logging.DEBUG
             else SimpleLogFormatter()
         )
@@ -163,7 +180,7 @@ def setup_logger(
     repo_logger = logging.getLogger("libvcs")
     if not repo_logger.handlers:
         repo_channel = logging.StreamHandler()
-        repo_channel.setFormatter(RepoLogFormatter())
+        repo_channel.setFormatter(RepoLogFormatter(color=use_color))
         repo_channel.addFilter(RepoFilter())
         repo_logger.addHandler(repo_channel)
     # Pin the libvcs StreamHandler's per-handler level using the verbosity
@@ -176,6 +193,8 @@ def setup_logger(
             logging.FileHandler,
         ):
             handler.setLevel(libvcs_stream_level)
+            if isinstance(handler.formatter, RepoLogFormatter):
+                handler.setFormatter(RepoLogFormatter(color=use_color))
     # The libvcs *logger* level is the floor for everything attached to it,
     # including any FileHandler we install later. Keep it low enough that
     # both the StreamHandler and the eventual FileHandler still see records
@@ -206,6 +225,9 @@ class LogFormatter(logging.Formatter):
         record : :py:class:`logging.LogRecord`
             Passed in from inside the :py:meth:`logging.Formatter.format` record.
         """
+        if not self.color:
+            return "(%(levelname)s) [%(asctime)s] %(name)s "
+
         reset = [Style.RESET_ALL]
         levelname = [
             LEVEL_COLORS.get(record.levelname, ""),
@@ -239,13 +261,16 @@ class LogFormatter(logging.Formatter):
 
     def __init__(
         self,
-        color: bool = True,
+        color: bool | None = None,
         fmt: str | None = None,
         datefmt: str | None = None,
         style: t.Literal["%", "{", "$"] = "%",
         validate: bool = True,
         defaults: t.Mapping[str, object] | None = None,
     ) -> None:
+        self.color = (
+            not bool(os.environ.get("NO_COLOR")) if color is None else bool(color)
+        )
         logging.Formatter.__init__(
             self,
             fmt=fmt,
@@ -282,6 +307,12 @@ class DebugLogFormatter(LogFormatter):
         record : :class:`logging.LogRecord`
             Passed from inside the :py:meth:`logging.Formatter.format` record.
         """
+        if not self.color:
+            return (
+                "(%(levelname)1.1s) [%(asctime)s] "
+                "%(name)s %(module)s.%(funcName)s():%(lineno)d"
+            )
+
         reset = [Style.RESET_ALL]
         levelname = [
             LEVEL_COLORS.get(record.levelname, ""),
@@ -331,14 +362,16 @@ class RepoLogFormatter(LogFormatter):
 
     def template(self, record: logging.LogRecord) -> str:
         """Template for logging vcs bin name, along with a contextual hint."""
-        record.message = (
-            f"{Fore.MAGENTA}{Style.BRIGHT}{record.message}{Fore.RESET}{Style.RESET_ALL}"
-        )
         if not hasattr(record, "bin_name") or not hasattr(record, "keyword"):
             msg = "A repository log record requires bin_name and keyword"
             raise AttributeError(msg)
+        if not self.color:
+            return f"|{record.bin_name}| ({record.keyword}) "
+        record.message = (
+            f"{Fore.MAGENTA}{Style.BRIGHT}{record.message}{Fore.RESET}{Style.RESET_ALL}"
+        )
         return (
-            f"{Fore.GREEN + Style.DIM}|{record.bin_name}| "
+            f"{Fore.GREEN}{Style.DIM}|{record.bin_name}|{Style.RESET_ALL} "
             f"{Fore.YELLOW}({record.keyword}) {Fore.RESET}"
         )
 

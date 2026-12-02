@@ -5,10 +5,11 @@ from __future__ import annotations
 import io
 import logging
 import pathlib
+import sys
 import typing as t
 
 import pytest
-from colorama import Fore
+from colorama import Fore, Style
 
 from vcspull.log import (
     LEVEL_COLORS,
@@ -793,3 +794,152 @@ def test_indicator_log_diverter_respects_verbose_user() -> None:
             restore()
     finally:
         indicator.close()
+
+
+def _make_repo_record(
+    msg: str = "configured Git target drifted",
+    *,
+    level: int = logging.WARNING,
+) -> logging.LogRecord:
+    """Create a LogRecord with libvcs repository metadata."""
+    record = logging.LogRecord(
+        name="libvcs.sync.git",
+        level=level,
+        pathname="/libvcs/sync/git.py",
+        lineno=1,
+        msg=msg,
+        args=(),
+        exc_info=None,
+    )
+    record.bin_name = "git"
+    record.keyword = "myrepo"
+    record.module = "git"
+    record.funcName = "sync"
+    return record
+
+
+def test_repo_formatter_resets_dim_before_keyword_and_message() -> None:
+    """RepoLogFormatter resets Style.DIM before keyword and message."""
+    formatter = RepoLogFormatter(color=True)
+    record = _make_repo_record()
+
+    result = formatter.format(record)
+
+    dim_prefix = f"{Fore.GREEN}{Style.DIM}|git|{Style.RESET_ALL}"
+    assert dim_prefix in result
+    assert result.index(Style.DIM) < result.index(Style.RESET_ALL)
+    assert result.index(Style.RESET_ALL) < result.index(Fore.YELLOW)
+    assert f"{Fore.YELLOW}(myrepo) " in result
+    assert (
+        f"{Fore.MAGENTA}{Style.BRIGHT}configured Git target drifted"
+        f"{Fore.RESET}{Style.RESET_ALL}"
+    ) in result
+
+
+@pytest.mark.parametrize(
+    ("formatter_cls", "expected_substrings"),
+    [
+        (
+            LogFormatter,
+            ["(WARNING)", "libvcs.sync.git", "configured Git target drifted"],
+        ),
+        (
+            DebugLogFormatter,
+            ["(W)", "libvcs.sync.git", "git.sync():1", "configured Git target drifted"],
+        ),
+        (
+            RepoLogFormatter,
+            ["|git| (myrepo)  configured Git target drifted"],
+        ),
+    ],
+    ids=["log_formatter", "debug_log_formatter", "repo_log_formatter"],
+)
+def test_log_formatters_color_false_emits_no_ansi(
+    formatter_cls: type[LogFormatter],
+    expected_substrings: list[str],
+) -> None:
+    """Formatters emit plain text without ANSI escapes when color=False."""
+    formatter = formatter_cls(color=False)
+    record = _make_repo_record()
+
+    result = formatter.format(record)
+
+    assert "\x1b[" not in result
+    for expected in expected_substrings:
+        assert expected in result
+
+
+@pytest.mark.parametrize(
+    "formatter_cls",
+    [LogFormatter, DebugLogFormatter, RepoLogFormatter],
+    ids=["log_formatter", "debug_log_formatter", "repo_log_formatter"],
+)
+def test_log_formatters_respect_no_color_env(
+    monkeypatch: pytest.MonkeyPatch,
+    formatter_cls: type[LogFormatter],
+) -> None:
+    """Formatters disable ANSI escapes when NO_COLOR is set."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    formatter = formatter_cls()
+    record = _make_repo_record()
+
+    result = formatter.format(record)
+
+    assert formatter.color is False
+    assert "\x1b[" not in result
+    if formatter_cls is RepoLogFormatter:
+        assert result == "|git| (myrepo)  configured Git target drifted"
+
+
+def test_log_formatter_explicit_color_overrides_no_color(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit color=True overrides NO_COLOR just like --color always."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    formatter = RepoLogFormatter(color=True)
+    record = _make_repo_record()
+
+    result = formatter.format(record)
+
+    assert formatter.color is True
+    assert "\x1b[" in result
+
+
+def test_setup_logger_respects_color_and_no_color(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """setup_logger wires color mode and NO_COLOR into log formatters."""
+    # Fake a TTY stdout so auto mode depends on NO_COLOR and --color.
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    setup_logger(level="DEBUG", color="auto")
+    vcspull_handler = logging.getLogger("vcspull").handlers[0]
+    libvcs_handler = logging.getLogger("libvcs").handlers[0]
+    assert isinstance(vcspull_handler.formatter, DebugLogFormatter)
+    assert isinstance(libvcs_handler.formatter, RepoLogFormatter)
+    assert vcspull_handler.formatter.color is False
+    assert libvcs_handler.formatter.color is False
+
+    # --color always overrides NO_COLOR and updates existing handlers.
+    setup_logger(level="DEBUG", color="always")
+    assert isinstance(vcspull_handler.formatter, DebugLogFormatter)
+    assert isinstance(libvcs_handler.formatter, RepoLogFormatter)
+    assert vcspull_handler.formatter.color is True
+    assert libvcs_handler.formatter.color is True
+
+    # --color never disables color even on a TTY without NO_COLOR.
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    setup_logger(level="DEBUG", color="never")
+    assert isinstance(vcspull_handler.formatter, DebugLogFormatter)
+    assert isinstance(libvcs_handler.formatter, RepoLogFormatter)
+    assert vcspull_handler.formatter.color is False
+    assert libvcs_handler.formatter.color is False
+
+    # Non-TTY stdout disables color in auto mode.
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    setup_logger(level="DEBUG", color="auto")
+    assert isinstance(vcspull_handler.formatter, DebugLogFormatter)
+    assert isinstance(libvcs_handler.formatter, RepoLogFormatter)
+    assert vcspull_handler.formatter.color is False
+    assert libvcs_handler.formatter.color is False

@@ -655,6 +655,7 @@ def _run(_args: builtins.list[str] | None) -> None:
         log=log,
         level=args.log_level.upper(),
         verbosity=getattr(args, "verbosity", 0),
+        color=getattr(args, "color", "auto"),
     )
 
     if args.subparser_name is None:
